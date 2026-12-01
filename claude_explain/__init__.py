@@ -10,6 +10,7 @@ an explanation in the background, ready the next time the card's answer is shown
 """
 
 import base64
+import hashlib
 import importlib
 import sys
 import json
@@ -57,6 +58,13 @@ SYSTEM = (
 
 DEFAULT_FIELDS = ["Explanation", "Supplement", "Back Extra", "Extra", "Extra Info"]
 CE_BLOCK = re.compile(r'<div class="claude-explain">.*?</div>', re.S | re.I)
+# Blocks saved as extras (highlights, /gen snippets, diagrams) carry this invisible marker, so saving a
+# full explanation replaces only the earlier full explanation and leaves the extras alone.
+CE_EXTRA = "<!--ce-extra-->"
+
+
+def _strip_full_blocks(value: str) -> str:
+    return CE_BLOCK.sub(lambda m: m.group(0) if CE_EXTRA in m.group(0) else "", value or "")
 
 FOLLOWUP = (
     "The student is asking a quick follow-up question about this card. Answer ONLY what they asked, directly, "
@@ -64,12 +72,29 @@ FOLLOWUP = (
     "background they did not ask for. Question: "
 )
 
-GEN_RE = re.compile(r"^/(?:g|gen|generate)\b\s*(.*)$", re.I | re.S)
+GEN_RE = re.compile(r"^/(g|gen|generate|diagram|img)\b\s*(.*)$", re.I | re.S)
+DIAGRAM_RE = re.compile(r"^(?:diagram|draw|sketch|image|picture|img)\b\s*(.*)$", re.I | re.S)
 GEN_SYSTEM = (
     "You write tiny add-ons for a university biology student's Anki flashcards, to be saved on the card. "
     "Do exactly what the instruction asks, about this card only, in ONE short snippet of at most ~40 words. "
     "No preamble, no headings, no explanation of what you did. Plain HTML only (<b>, <i>, <br>, <sub>, <sup>). "
     "Be accurate and never contradict the card; if you are unsure of a fact, leave it out."
+)
+
+DIAGRAM_SYSTEM = (
+    "You draw ONE very simple diagram for a university biology student's Anki flashcard, as SVG. "
+    "Output ONLY the <svg> element, nothing before or after it.\n"
+    "Rules:\n"
+    "- viewBox=\"0 0 600 380\". No <style>, scripts, external images or fonts; presentation attributes only.\n"
+    "- Keep it minimal: at most about 12 labelled parts and 25 elements in total. Boxes, circles, simple shapes and arrows. "
+    "No decoration, no shading.\n"
+    "- Draw only what the card is about, using only facts in the card or lecture notes given; never add facts or "
+    "contradict the notes. Label parts with the card's own terms, 1-3 words each, font-size 16-20.\n"
+    "- Every label sits on a light-filled shape (fill #f4f4f4 or a pale tint) with dark text (#222), so it is readable on "
+    "both light and dark card backgrounds. Lines and arrows #666, stroke-width 2. No background rectangle.\n"
+    "- Arrowheads via <marker> if needed. Make the arrow directions match the real flow or sequence.\n"
+    "- If the card is not naturally visual, draw the simplest sensible relationship: parts of a whole, a sequence, or a comparison.\n"
+    "- If the student gave a hint, follow it."
 )
 
 # card_id -> {"messages": [...], "html": str, "model": str}
@@ -79,6 +104,8 @@ _pending: set = set()
 # card_id -> last /gen snippet (label + html), and the cards whose box is currently showing one
 _gen: dict = {}
 _showing_gen: set = set()
+# card_id -> SVG source of the last /gen diagram (absent when the last /gen was a text snippet)
+_gen_svg: dict = {}
 
 
 def cfg() -> dict:
@@ -138,8 +165,11 @@ def _ankipapers():
     return _AP_MODULES
 
 
-def _lecture_section(note) -> str:
-    """The heading section of the AnkiPapers paper this note came from, or ''."""
+def _lecture_section(note, scope=None, max_chars=None, max_lines=None) -> str:
+    """The heading section of the AnkiPapers paper this note came from, or ''.
+
+    scope / max_chars / max_lines override the config (used by the cheap /gen diagram request).
+    """
     c = cfg()
     if not c.get("lecture_context", True) or "AnkiPapers_Source" not in note:
         return ""
@@ -181,9 +211,10 @@ def _lecture_section(note) -> str:
 
     marked = list(lines)
     marked[line] = marked[line] + "   ◀ THIS CARD"
-    limit = int(c.get("lecture_context_lines", 80))
-    max_chars = int(c.get("lecture_context_chars", 8000))
-    if c.get("lecture_scope", "paper") == "paper" and len(content) <= int(c.get("lecture_paper_chars", 15000)):
+    limit = int(max_lines or c.get("lecture_context_lines", 80))
+    cap = int(max_chars or 0)
+    max_chars = cap or int(c.get("lecture_context_chars", 8000))
+    if (scope or c.get("lecture_scope", "paper")) == "paper" and len(content) <= int(c.get("lecture_paper_chars", 15000)):
         # The whole lecture, so a mechanism explained earlier in the notes is available too.
         section = marked
         max_chars = int(c.get("lecture_paper_chars", 15000)) + 500
@@ -374,6 +405,11 @@ def generate(instr: str) -> None:
     """/gen <what you want>: a short, card-only snippet, cheap on tokens, ready to save."""
     r = mw.reviewer
     card, c = r.card, cfg()
+    dm = DIAGRAM_RE.match(instr.strip())
+    if dm:
+        _generate_diagram(card, dm.group(1).strip())
+        return
+    _gen_svg.pop(card.id, None)
     instr = instr.strip() or "a short memory hook (mnemonic or vivid image) for this card"
     q = strip_html(CE_BLOCK.sub("", card.question())).strip()
     a = strip_html(CE_BLOCK.sub("", card.answer())).strip()
@@ -403,6 +439,93 @@ def generate(instr: str) -> None:
     )
 
 
+def _finish_svg(svg: str) -> str:
+    """Strip anything active or external from model-made SVG and give it a fixed, scalable frame."""
+    svg = re.sub(r"<\s*(script|foreignObject|style|iframe|image)\b[^>]*>.*?<\s*/\s*\1\s*>", "", svg, flags=re.S | re.I)
+    svg = re.sub(r"<\s*(script|foreignObject|style|iframe|image)\b[^>]*/\s*>", "", svg, flags=re.I)
+    svg = re.sub(r"\son\w+\s*=\s*(\"[^\"]*\"|'[^']*')", "", svg, flags=re.I)
+    svg = re.sub(r"\s(?:xlink:)?href\s*=\s*(\"[^\"]*\"|'[^']*')", "", svg, flags=re.I)
+    m = re.match(r"<svg\b([^>]*)>", svg, re.I | re.S)
+    attrs = m.group(1)
+    vb = re.search(r"viewBox\s*=\s*[\"']([^\"']+)[\"']", attrs, re.I)
+    nums = re.findall(r"-?\d+(?:\.\d+)?", vb.group(1)) if vb else []
+    box = [float(n) for n in nums[:4]] if len(nums) >= 4 and float(nums[2]) > 0 and float(nums[3]) > 0 else [0, 0, 600, 380]
+    for name in ("xmlns", "viewBox", "width", "height"):
+        attrs = re.sub(rf"\s{name}\s*=\s*(\"[^\"]*\"|'[^']*')", "", attrs, flags=re.I)
+    root = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="%g %g %g %g" width="%d" height="%d"%s>'
+        % (box[0], box[1], box[2], box[3], box[2], box[3], attrs.rstrip("/ "))
+    )
+    return root + svg[m.end():]
+
+
+def _generate_diagram(card, hint: str) -> None:
+    """/gen diagram [hint]: one small SVG drawn from the card (and its lecture section), cheap on tokens."""
+    c, cid = cfg(), card.id
+    q = strip_html(CE_BLOCK.sub("", card.question())).strip()
+    a = strip_html(CE_BLOCK.sub("", card.answer())).strip()
+    text = (a if q and q in a else f"{q}\n---\n{a}")[:1500]
+    notes = ""
+    if c.get("diagram_use_notes", True):
+        try:
+            notes = _lecture_section(
+                card.note(), scope="section", max_chars=int(c.get("diagram_notes_chars", 2500)), max_lines=30
+            )
+        except Exception:  # noqa: BLE001
+            notes = ""
+    prompt = f"CARD:\n{text}\n"
+    if notes:
+        prompt += f"\nLECTURE NOTES (the student's own; the diagram must agree with them):\n{notes}\n"
+    prompt += "\nDRAW: " + (hint or "the simplest diagram that shows what this card is about")
+    messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+    model = c.get("diagram_model") or c.get("generate_model") or "claude-sonnet-5-5"
+    label = _label("diagram", model, bool(notes))
+    _set_output(label + "<p class='ce-wait'><i>Drawing…</i></p>")
+
+    def done(fut):
+        svg, err = None, None
+        try:
+            out = fut.result()
+            m = re.search(r"<svg\b.*?</svg>", out, re.S | re.I)
+            if m:
+                svg = _finish_svg(m.group(0))
+            elif "<svg" in out.lower():
+                err = "The diagram was too big and got cut off. Try again, or add a hint like /gen diagram just the 3 main parts."
+            else:
+                err = "Claude didn't return a diagram. Try again, or add a hint like /gen diagram flow of water."
+        except Exception as e:  # noqa: BLE001
+            err = str(e)
+        rr = mw.reviewer
+        if svg:
+            _gen[cid] = label + svg + "<p class='ce-label'>Save to field (or Shift+X) adds this as an image on the card.</p>"
+            _gen_svg[cid] = svg
+            if rr.card and rr.card.id == cid:
+                _showing_gen.add(cid)
+        if rr.card and rr.card.id == cid:
+            _set_output(_gen[cid] if svg else label + f"<p class='ce-err'>{err}</p>")
+
+    mw.taskman.run_in_background(
+        lambda: _call_claude(messages, model, system=DIAGRAM_SYSTEM, max_tokens=int(c.get("diagram_max_tokens", 1800))),
+        done,
+    )
+
+
+def save_diagram(card, svg: str) -> None:
+    """Write the SVG into the collection's media folder and add it to the card as an image."""
+    name = f"claude_diagram_{card.nid}_{hashlib.md5(svg.encode('utf-8')).hexdigest()[:8]}.svg"
+    try:
+        try:
+            fname = mw.col.media.write_data(name, svg.encode("utf-8"))
+        except AttributeError:  # very old Anki
+            with open(os.path.join(mw.col.media.dir(), name), "wb") as f:
+                f.write(svg.encode("utf-8"))
+            fname = name
+    except Exception as e:  # noqa: BLE001
+        showInfo(f"Couldn't save the diagram file: {e}")
+        return
+    _save_html(card, f'<img src="{fname}" style="max-width:100%;height:auto">', replace=False, what="Diagram")
+
+
 def ask(question: str) -> None:
     r = mw.reviewer
     question = question.strip()
@@ -410,7 +533,8 @@ def ask(question: str) -> None:
         return
     g = GEN_RE.match(question)
     if g:
-        generate(g.group(1))
+        cmd, rest = g.group(1).lower(), g.group(2)
+        generate(("diagram " + rest) if cmd in ("diagram", "img") else rest)
         return
     sess = _sessions.get(r.card.id)
     if sess and sess["messages"]:
@@ -430,7 +554,7 @@ def ask(question: str) -> None:
     _run(r.card, messages, prefix, model)
 
 
-def _save_html(card, html: str, quiet: bool = False, replace: bool = True) -> bool:
+def _save_html(card, html: str, quiet: bool = False, replace: bool = True, what: str = None) -> bool:
     """Write an explanation into the card's extra-info field. True if a write was started.
 
     replace: swap out any earlier saved explanation (a full save). With replace=False the new
@@ -450,21 +574,25 @@ def _save_html(card, html: str, quiet: bool = False, replace: bool = True) -> bo
         if not quiet:
             tooltip("That's already saved on this card.")
         return False
-    existing = (CE_BLOCK.sub("", note[field]) if replace else note[field]).rstrip()
+    existing = (_strip_full_blocks(note[field]) if replace else note[field]).rstrip()
     while existing.endswith("<br>"):
         existing = existing[:-4].rstrip()
     sep = "<hr>" if strip_html(existing).strip() else ""
-    note[field] = existing + f'<div class="claude-explain">{sep}{body}</div>'
+    marker = "" if replace else CE_EXTRA
+    note[field] = existing + f'<div class="claude-explain">{marker}{sep}{body}</div>'
     op = update_note(parent=mw, note=note)
     if not quiet:
-        op = op.success(lambda _: tooltip(f"Saved to {field}" if replace else f"Highlight saved to {field}"))
+        label = what or ("Explanation" if replace else "Highlight")
+        op = op.success(lambda _: tooltip(f"{label} saved to {field}"))
     op.run_in_background()
     return True
 
 
 def _has_saved_explanation(card) -> bool:
     note = card.note()
-    return any(CE_BLOCK.search(note[f]) for f in _target_fields() if f in note)
+    return any(
+        CE_EXTRA not in blk for f in _target_fields() if f in note for blk in CE_BLOCK.findall(note[f])
+    )
 
 
 def save_to_field() -> None:
@@ -473,7 +601,10 @@ def save_to_field() -> None:
         return
     cid = r.card.id
     if cid in _showing_gen and _gen.get(cid):
-        _save_html(r.card, _gen[cid], replace=False)
+        if _gen_svg.get(cid):
+            save_diagram(r.card, _gen_svg[cid])
+        else:
+            _save_html(r.card, _gen[cid], replace=False, what="Snippet")
         return
     sess = _sessions.get(cid)
     if not sess or not sess.get("html"):
@@ -535,12 +666,13 @@ BAR = """
     <button onclick="pycmd('ce:explain:exam')">Exam</button>
     <button onclick="pycmd('ce:explain:mcat')">MCAT</button>
     <button onclick="pycmd('ce:explain:deep')">Deep</button>
+    <button onclick="pycmd('ce:ask:'+encodeURIComponent('/diagram'))" title="Draw a simple diagram of this card (type /gen diagram <hint> to steer it)">Diagram</button>
     <button onclick="pycmd('ce:save')" title="Add to the card's extra-info field (Supplement / Back Extra)">Save to field</button>
     <button onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Highlight part of the explanation, then click to save just that part">Save highlight</button>
   </div>
   <div id="ce-out" style="display:none"></div>
   <form id="ce-ask" onsubmit="var i=document.getElementById('ce-in');if(i.value){pycmd('ce:ask:'+encodeURIComponent(i.value));i.value='';}return false;">
-    <input id="ce-in" placeholder="Ask a follow-up…  or  /gen mnemonic  (Enter)" autocomplete="off"
+    <input id="ce-in" placeholder="Ask a follow-up…  or  /gen mnemonic  ·  /gen diagram  (Enter)" autocomplete="off"
       onkeydown="event.stopPropagation()">
   </form>
 </div>
@@ -554,6 +686,7 @@ BAR = """
 #ce-out .ce-label{font-size:.75em;letter-spacing:.08em;opacity:.6;margin:0 0 4px}
 #ce-out .ce-q{margin-top:12px;opacity:.85}
 #ce-out .ce-err{color:#d33}
+#ce-out svg{max-width:100%;height:auto;display:block;margin:8px 0}
 #ce-ask{margin-top:8px}
 #ce-in{width:100%;box-sizing:border-box;padding:6px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
 </style>

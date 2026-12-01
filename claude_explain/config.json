@@ -28,5 +28,9 @@
     "lecture_paper_chars": 15000,
     "selection_shortcut": "Shift+S",
     "generate_model": "claude-sonnet-5-5",
-    "gen_max_tokens": 200
+    "gen_max_tokens": 200,
+    "diagram_model": "claude-sonnet-5-5",
+    "diagram_max_tokens": 1800,
+    "diagram_use_notes": true,
+    "diagram_notes_chars": 2500
 }
