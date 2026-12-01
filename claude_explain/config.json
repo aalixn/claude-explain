@@ -1,0 +1,20 @@
+{
+    "api_key": "",
+    "model": "claude-sonnet-5-5",
+    "mode_models": {
+        "deep": "claude-opus-5-5"
+    },
+    "max_tokens": 1200,
+    "default_mode": "exam",
+    "shortcut": "x",
+    "save_shortcut": "Shift+x",
+    "explanation_field": [
+        "Explanation",
+        "Supplement",
+        "Back Extra",
+        "Extra",
+        "Extra Info"
+    ],
+    "max_images": 3,
+    "show_bar": true
+}
