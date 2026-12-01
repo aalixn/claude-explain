@@ -16,5 +16,17 @@
         "Extra Info"
     ],
     "max_images": 3,
-    "show_bar": true
+    "show_bar": true,
+    "lecture_context": true,
+    "lecture_context_lines": 80,
+    "auto_explain_on_again": true,
+    "auto_again_mode": "exam",
+    "auto_save_on_again": false,
+    "auto_skip_if_saved": true,
+    "ankipapers_addon": "344934142",
+    "lecture_scope": "paper",
+    "lecture_paper_chars": 15000,
+    "selection_shortcut": "Shift+S",
+    "generate_model": "claude-sonnet-5-5",
+    "gen_max_tokens": 200
 }

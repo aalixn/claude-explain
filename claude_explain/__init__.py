@@ -3,9 +3,15 @@
 On the answer side of a card you get a small bar of buttons (Simple / Exam / MCAT / Deep),
 a follow-up box, and a "Save to field" button that writes the explanation into the note
 so it syncs to AnkiMobile/AnkiDroid.
+
+For AnkiPapers cards, the section of the lecture paper the card came from is sent along,
+so explanations follow the student's own notes. Pressing Again on a card quietly fetches
+an explanation in the background, ready the next time the card's answer is shown.
 """
 
 import base64
+import importlib
+import sys
 import json
 import os
 import re
@@ -29,7 +35,7 @@ IMG_TYPES = {
 }
 
 MODES = {
-    "simple": "Explain it simply, like to a smart first-year student. Use one everyday analogy. Max ~120 words.",
+    "simple": "Explain it simply, like to a smart first-year student. Add one everyday analogy only if it maps accurately. Max ~120 words.",
     "exam": "Explain it for a university biology exam: the key mechanism, why the answer is right, "
     "and the most common trap or confusion. Max ~200 words.",
     "mcat": "Explain it MCAT-style: the core concept, how it links to 1-2 related high-yield topics, "
@@ -40,6 +46,10 @@ MODES = {
 SYSTEM = (
     "You are a tutor helping a university biology student understand an Anki flashcard. "
     "The student can see the answer already; your job is to explain WHY it is correct so it sticks. "
+    "Accuracy matters more than cleverness: a wrong explanation is worse than none, so never invent details, "
+    "and if you are unsure how something works, say so. "
+    "Analogies are risky: use one only if every part maps correctly onto the real structure. State what each part "
+    "stands for (for example 'bulb = ampulla') and say where the analogy breaks down; if it does not map cleanly, skip it. "
     "If the card itself looks wrong or misleading, say so briefly. "
     "Output ONLY an HTML fragment using <p>, <ul>, <ol>, <li>, <b>, <i>, <sub>, <sup>, <br>. "
     "No markdown, no code fences, no headings, no <script> or <style>."
@@ -48,8 +58,27 @@ SYSTEM = (
 DEFAULT_FIELDS = ["Explanation", "Supplement", "Back Extra", "Extra", "Extra Info"]
 CE_BLOCK = re.compile(r'<div class="claude-explain">.*?</div>', re.S | re.I)
 
-# card_id -> {"messages": [...], "html": str}
+FOLLOWUP = (
+    "The student is asking a quick follow-up question about this card. Answer ONLY what they asked, directly, "
+    "in 1-3 short sentences, unless they clearly ask for more detail. Do not re-explain the card or add "
+    "background they did not ask for. Question: "
+)
+
+GEN_RE = re.compile(r"^/(?:g|gen|generate)\b\s*(.*)$", re.I | re.S)
+GEN_SYSTEM = (
+    "You write tiny add-ons for a university biology student's Anki flashcards, to be saved on the card. "
+    "Do exactly what the instruction asks, about this card only, in ONE short snippet of at most ~40 words. "
+    "No preamble, no headings, no explanation of what you did. Plain HTML only (<b>, <i>, <br>, <sub>, <sup>). "
+    "Be accurate and never contradict the card; if you are unsure of a fact, leave it out."
+)
+
+# card_id -> {"messages": [...], "html": str, "model": str}
 _sessions: dict = {}
+# card ids with a request in flight
+_pending: set = set()
+# card_id -> last /gen snippet (label + html), and the cards whose box is currently showing one
+_gen: dict = {}
+_showing_gen: set = set()
 
 
 def cfg() -> dict:
@@ -83,7 +112,99 @@ def _card_images(note, limit: int) -> list:
     return blocks
 
 
-def _card_context(card) -> list:
+# ---------- AnkiPapers lecture context ----------
+
+_AP_MODULES = None
+HEADING_LINE = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
+
+
+def _ankipapers():
+    """(storage, card_manager) modules of the AnkiPapers add-on, or (None, None)."""
+    global _AP_MODULES
+    if _AP_MODULES is not None and _AP_MODULES[0] is not None:
+        return _AP_MODULES
+    names = [str(cfg().get("ankipapers_addon") or "344934142")]
+    names += sorted({m.split(".")[0] for m in list(sys.modules) if m.endswith(".core.storage")})
+    for name in names:
+        try:
+            st = importlib.import_module(f"{name}.core.storage")
+            cm = importlib.import_module(f"{name}.core.card_manager")
+        except Exception:
+            continue
+        if hasattr(st, "load_paper"):
+            _AP_MODULES = (st, cm)
+            return _AP_MODULES
+    _AP_MODULES = (None, None)
+    return _AP_MODULES
+
+
+def _lecture_section(note) -> str:
+    """The heading section of the AnkiPapers paper this note came from, or ''."""
+    c = cfg()
+    if not c.get("lecture_context", True) or "AnkiPapers_Source" not in note:
+        return ""
+    m = re.match(r"^(.+):(\d+)$", strip_html(note["AnkiPapers_Source"]).strip())
+    if not m:
+        return ""
+    st, cm = _ankipapers()
+    if st is None:
+        return ""
+    try:
+        paper = st.load_paper(m.group(1))
+    except Exception:
+        return ""
+    content = getattr(paper, "content", "") if paper else ""
+    if not content:
+        return ""
+    line = None
+    try:
+        line = cm.current_line_for_note(paper, note.id)
+    except Exception:
+        pass
+    lines = content.split("\n")
+    line = int(m.group(2)) if line is None else line
+    line = max(0, min(line, len(lines) - 1))
+
+    # From the nearest heading above the card to the next heading at the same or a higher level.
+    start, level = 0, 7
+    for i in range(line, -1, -1):
+        h = HEADING_LINE.match(lines[i])
+        if h:
+            start, level = i, len(h.group(1))
+            break
+    end = len(lines)
+    for i in range(line + 1, len(lines)):
+        h = HEADING_LINE.match(lines[i])
+        if h and len(h.group(1)) <= level:
+            end = i
+            break
+
+    marked = list(lines)
+    marked[line] = marked[line] + "   ◀ THIS CARD"
+    limit = int(c.get("lecture_context_lines", 80))
+    max_chars = int(c.get("lecture_context_chars", 8000))
+    if c.get("lecture_scope", "paper") == "paper" and len(content) <= int(c.get("lecture_paper_chars", 15000)):
+        # The whole lecture, so a mechanism explained earlier in the notes is available too.
+        section = marked
+        max_chars = int(c.get("lecture_paper_chars", 15000)) + 500
+    elif end - start > limit:
+        lo = max(start + 1, line - limit // 2)
+        hi = min(end, lo + limit)
+        section = [marked[start]] + (["…"] if lo > start + 1 else []) + marked[lo:hi] + (["…"] if hi < end else [])
+    else:
+        section = marked[start:end]
+
+    text = "\n".join(section)
+    text = re.sub(r"<!--ap:[^>]*-->", "", text)
+    text = re.sub(r"!\[[^\]]*\]\(data:[^)]*\)", "[image]", text)
+    text = re.sub(r"data:image/[^)\s\"']+", "[image]", text)
+    title = getattr(paper, "title", "") or ""
+    out = (f"Paper: {title}\n" if title else "") + text.strip()
+    return out[:max_chars]
+
+
+def _card_context(card) -> tuple:
+    """(content blocks for the API, whether lecture notes were included)."""
     c = cfg()
     note = card.note()
     q = strip_html(CE_BLOCK.sub("", card.question())).strip()
@@ -100,7 +221,20 @@ def _card_context(card) -> list:
         f"BACK (as shown):\n{a}\n\n"
         f"RAW FIELDS:\n{fields}"
     )
-    return _card_images(note, int(c.get("max_images", 3))) + [{"type": "text", "text": text}]
+    lecture = _lecture_section(note)
+    if lecture:
+        text = (
+            "LECTURE NOTES: the student's own notes for this lecture (the card's line is marked ◀ THIS CARD). "
+            "They are the source of truth for what this course teaches. Base the explanation on them: use their "
+            "terms and facts, connect the card to the points around it, and never contradict them. "
+            "You may add helpful background, but it must be consistent with the notes: never state anything that "
+            "contradicts them, and if something you would normally say conflicts with the notes, leave it out and "
+            "follow the notes. Do not add a separate section or label for extra material; weave it in naturally. "
+            "Check any analogy against the notes (which part does what) before using it, and skip it if you "
+            "cannot map every part.\n"
+            f"<notes>\n{lecture}\n</notes>\n\n" + text
+        )
+    return _card_images(note, int(c.get("max_images", 3))) + [{"type": "text", "text": text}], bool(lecture)
 
 
 # ---------- API ----------
@@ -111,7 +245,7 @@ def _model_for(mode: str) -> str:
     return per_mode.get(mode) or c.get("model", "claude-sonnet-5-5")
 
 
-def _call_claude(messages: list, model: str) -> str:
+def _call_claude(messages: list, model: str, system: str = None, max_tokens: int = None) -> str:
     c = cfg()
     key = (c.get("api_key") or "").strip() or os.environ.get("ANTHROPIC_API_KEY", "")
     r = requests.post(
@@ -123,8 +257,8 @@ def _call_claude(messages: list, model: str) -> str:
         },
         json={
             "model": model,
-            "max_tokens": int(c.get("max_tokens", 1200)),
-            "system": SYSTEM,
+            "max_tokens": int(max_tokens or c.get("max_tokens", 1200)),
+            "system": system or SYSTEM,
             "messages": messages,
         },
         timeout=90,
@@ -157,8 +291,18 @@ def _set_output(html: str) -> None:
     mw.reviewer.web.eval(js)
 
 
+def _key_set() -> bool:
+    return bool((cfg().get("api_key") or "").strip() or os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def _label(mode: str, model: str, notes: bool, auto: bool = False) -> str:
+    short = model.replace("claude-", "").split("-")[0].title()
+    parts = (["AUTO"] if auto else []) + [mode.upper(), short] + (["your notes"] if notes else [])
+    return f"<p class='ce-label'>{' · '.join(parts)}</p>"
+
+
 def _has_key() -> bool:
-    if (cfg().get("api_key") or "").strip() or os.environ.get("ANTHROPIC_API_KEY"):
+    if _key_set():
         return True
     showInfo(
         "Claude Explain needs an Anthropic API key.\n\n"
@@ -168,25 +312,46 @@ def _has_key() -> bool:
     return False
 
 
-def _run(card, messages: list, prefix_html: str, model: str) -> None:
-    cid = card.id
-    _set_output(prefix_html + "<p class='ce-wait'><i>Asking Claude…</i></p>")
+def _request(cid: int, messages: list, prefix_html: str, model: str,
+             show: bool = True, after=None) -> None:
+    """Ask Claude in the background and store the reply in _sessions[cid].
+
+    show: put a "thinking" line in the reviewer now and the reply (or error) when it lands.
+    Quiet requests (auto-explain) only update the reviewer if that card's answer is showing.
+    after: called with the session on success, on the main thread.
+    """
+    if show:
+        _showing_gen.discard(cid)
+        _set_output(prefix_html + "<p class='ce-wait'><i>Asking Claude…</i></p>")
+    _pending.add(cid)
 
     def on_done(fut):
+        _pending.discard(cid)
         try:
-            reply = fut.result()
+            reply, err = fut.result(), None
         except Exception as e:  # noqa: BLE001
-            reply = None
-            err = f"<p class='ce-err'>{e}</p>"
+            reply, err = None, f"<p class='ce-err'>{e}</p>"
         sess = _sessions.setdefault(cid, {"messages": [], "html": ""})
         if reply is not None:
             sess["messages"] = messages + [{"role": "assistant", "content": reply}]
             sess["html"] = prefix_html + reply
             sess["model"] = model
-        if mw.reviewer.card and mw.reviewer.card.id == cid:
+            if after:
+                try:
+                    after(sess)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[Claude Explain] {e}")
+        elif not show:
+            print(f"[Claude Explain] auto-explain failed: {err}")
+        r = mw.reviewer
+        if r.card and r.card.id == cid and (show or (reply is not None and r.state == "answer")):
             _set_output(sess["html"] if reply is not None else prefix_html + err)
 
     mw.taskman.run_in_background(lambda: _call_claude(messages, model), on_done)
+
+
+def _run(card, messages: list, prefix_html: str, model: str) -> None:
+    _request(card.id, messages, prefix_html, model, show=True)
 
 
 def explain(mode: str) -> None:
@@ -199,11 +364,43 @@ def explain(mode: str) -> None:
     if not _has_key():
         return
     instr = MODES.get(mode, MODES["exam"])
-    content = _card_context(r.card) + [{"type": "text", "text": f"\n\nTask: {instr}"}]
+    content, notes = _card_context(r.card)
+    content = content + [{"type": "text", "text": f"\n\nTask: {instr}"}]
     model = _model_for(mode)
-    short = model.replace("claude-", "").split("-")[0].title()
-    label = f"<p class='ce-label'>{mode.upper()} · {short}</p>"
-    _run(r.card, [{"role": "user", "content": content}], label, model)
+    _run(r.card, [{"role": "user", "content": content}], _label(mode, model, notes), model)
+
+
+def generate(instr: str) -> None:
+    """/gen <what you want>: a short, card-only snippet, cheap on tokens, ready to save."""
+    r = mw.reviewer
+    card, c = r.card, cfg()
+    instr = instr.strip() or "a short memory hook (mnemonic or vivid image) for this card"
+    q = strip_html(CE_BLOCK.sub("", card.question())).strip()
+    a = strip_html(CE_BLOCK.sub("", card.answer())).strip()
+    text = (a if q and q in a else f"{q}\n---\n{a}")[:1500]
+    messages = [{"role": "user", "content": [{"type": "text", "text": f"CARD:\n{text}\n\nGENERATE: {instr}"}]}]
+    model = c.get("generate_model") or "claude-sonnet-5-5"
+    label = _label("gen", model, False)
+    cid = card.id
+    _set_output(label + "<p class='ce-wait'><i>Generating…</i></p>")
+
+    def done(fut):
+        try:
+            reply, err = fut.result(), None
+        except Exception as e:  # noqa: BLE001
+            reply, err = None, f"<p class='ce-err'>{e}</p>"
+        if reply is not None:
+            _gen[cid] = label + reply
+        rr = mw.reviewer
+        if rr.card and rr.card.id == cid:
+            if reply is not None:
+                _showing_gen.add(cid)
+            _set_output(_gen[cid] if reply is not None else label + err)
+
+    mw.taskman.run_in_background(
+        lambda: _call_claude(messages, model, system=GEN_SYSTEM, max_tokens=int(c.get("gen_max_tokens", 200))),
+        done,
+    )
 
 
 def ask(question: str) -> None:
@@ -211,42 +408,123 @@ def ask(question: str) -> None:
     question = question.strip()
     if not r.card or not question or not _has_key():
         return
+    g = GEN_RE.match(question)
+    if g:
+        generate(g.group(1))
+        return
     sess = _sessions.get(r.card.id)
     if sess and sess["messages"]:
-        messages = sess["messages"] + [{"role": "user", "content": question}]
+        messages = sess["messages"] + [{"role": "user", "content": FOLLOWUP + question}]
         prefix = sess["html"]
         model = sess.get("model") or _model_for("")
     else:
-        messages = [{"role": "user", "content": _card_context(r.card) + [{"type": "text", "text": question}]}]
+        content, _ = _card_context(r.card)
+        messages = [{"role": "user", "content": content + [{"type": "text", "text": "\n\n" + FOLLOWUP + question}]}]
         prefix = ""
         model = _model_for("")
-    safe_q = question.replace("&", "&amp;").replace("<", "&lt;")
-    _run(r.card, messages, prefix + f"<p class='ce-q'><b>You:</b> {safe_q}</p>", model)
+    # Show what was asked only when it is a real question (ends with "?"); plain requests like
+    # "pronunciation" just get their answer.
+    if question.rstrip().endswith("?"):
+        safe_q = question.replace("&", "&amp;").replace("<", "&lt;")
+        prefix += f"<p class='ce-q'><b>You:</b> {safe_q}</p>"
+    _run(r.card, messages, prefix, model)
+
+
+def _save_html(card, html: str, quiet: bool = False, replace: bool = True) -> bool:
+    """Write an explanation into the card's extra-info field. True if a write was started.
+
+    replace: swap out any earlier saved explanation (a full save). With replace=False the new
+    block is added after what is there, so several highlighted snippets can pile up.
+    """
+    note = card.note()
+    field = next((f for f in _target_fields() if f in note), None)
+    if not field:
+        if not quiet:
+            showInfo(
+                "This note type has none of these fields: " + ", ".join(_target_fields()) + ".\n\n"
+                "Add one via Browse → Fields, or set \"explanation_field\" in the add-on config."
+            )
+        return False
+    body = re.sub(r"<p class='ce-label'>.*?</p>", "", html)
+    if not replace and body.strip() and body.strip() in note[field]:
+        if not quiet:
+            tooltip("That's already saved on this card.")
+        return False
+    existing = (CE_BLOCK.sub("", note[field]) if replace else note[field]).rstrip()
+    while existing.endswith("<br>"):
+        existing = existing[:-4].rstrip()
+    sep = "<hr>" if strip_html(existing).strip() else ""
+    note[field] = existing + f'<div class="claude-explain">{sep}{body}</div>'
+    op = update_note(parent=mw, note=note)
+    if not quiet:
+        op = op.success(lambda _: tooltip(f"Saved to {field}" if replace else f"Highlight saved to {field}"))
+    op.run_in_background()
+    return True
+
+
+def _has_saved_explanation(card) -> bool:
+    note = card.note()
+    return any(CE_BLOCK.search(note[f]) for f in _target_fields() if f in note)
 
 
 def save_to_field() -> None:
     r = mw.reviewer
     if not r.card:
         return
-    sess = _sessions.get(r.card.id)
+    cid = r.card.id
+    if cid in _showing_gen and _gen.get(cid):
+        _save_html(r.card, _gen[cid], replace=False)
+        return
+    sess = _sessions.get(cid)
     if not sess or not sess.get("html"):
         tooltip("Nothing to save yet — get an explanation first.")
         return
-    note = r.card.note()
-    field = next((f for f in _target_fields() if f in note), None)
-    if not field:
-        showInfo(
-            "This note type has none of these fields: " + ", ".join(_target_fields()) + ".\n\n"
-            "Add one via Browse → Fields, or set \"explanation_field\" in the add-on config."
-        )
+    _save_html(r.card, sess["html"])
+
+
+# ---------- save just a highlighted part ----------
+
+# Runs in the reviewer page: the HTML of whatever is selected inside the Claude box ('' if none).
+SEL_JS = """(function(){var s=window.getSelection();if(!s||s.isCollapsed||!s.rangeCount){return '';}var o=document.getElementById('ce-out');var r=s.getRangeAt(0);if(!o||!o.contains(r.commonAncestorContainer)){return '';}var d=document.createElement('div');d.appendChild(r.cloneContents());return d.innerHTML;})()"""
+
+
+def save_selection(html) -> None:
+    r = mw.reviewer
+    if not r.card:
         return
-    body = re.sub(r"<p class='ce-label'>.*?</p>", "", sess["html"])
-    existing = CE_BLOCK.sub("", note[field]).rstrip()
-    while existing.endswith("<br>"):
-        existing = existing[:-4].rstrip()
-    sep = "<hr>" if strip_html(existing).strip() else ""
-    note[field] = existing + f'<div class="claude-explain">{sep}{body}</div>'
-    update_note(parent=mw, note=note).success(lambda _: tooltip(f"Saved to {field}")).run_in_background()
+    html = _clean((html or "").strip())
+    if not strip_html(html).strip():
+        tooltip("Highlight some text in the Claude explanation first.")
+        return
+    _save_html(r.card, html, replace=False)
+
+
+def save_selection_from_page() -> None:
+    if mw.reviewer.card:
+        mw.reviewer.web.evalWithCallback(SEL_JS, save_selection)
+
+
+# ---------- auto-explain on Again ----------
+
+def on_answer(reviewer, card, ease: int) -> None:
+    c = cfg()
+    if ease != 1 or not c.get("auto_explain_on_again", True) or not _key_set():
+        return
+    sess = _sessions.get(card.id)
+    if card.id in _pending or (sess and sess.get("html")):
+        return
+    if c.get("auto_skip_if_saved", True) and _has_saved_explanation(card):
+        return
+    mode = c.get("auto_again_mode", "exam")
+    content, notes = _card_context(card)
+    content = content + [{"type": "text", "text": f"\n\nThe student just got this card wrong. Task: {MODES.get(mode, MODES['exam'])}"}]
+    model = _model_for(mode)
+    after = None
+    if c.get("auto_save_on_again", False):
+        cid = card.id
+        after = lambda sess: _save_html(mw.col.get_card(cid), sess["html"], quiet=True)
+    _request(card.id, [{"role": "user", "content": content}], _label(mode, model, notes, auto=True),
+             model, show=False, after=after)
 
 
 BAR = """
@@ -258,10 +536,11 @@ BAR = """
     <button onclick="pycmd('ce:explain:mcat')">MCAT</button>
     <button onclick="pycmd('ce:explain:deep')">Deep</button>
     <button onclick="pycmd('ce:save')" title="Add to the card's extra-info field (Supplement / Back Extra)">Save to field</button>
+    <button onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Highlight part of the explanation, then click to save just that part">Save highlight</button>
   </div>
   <div id="ce-out" style="display:none"></div>
   <form id="ce-ask" onsubmit="var i=document.getElementById('ce-in');if(i.value){pycmd('ce:ask:'+encodeURIComponent(i.value));i.value='';}return false;">
-    <input id="ce-in" placeholder="Ask a follow-up… (Enter)" autocomplete="off"
+    <input id="ce-in" placeholder="Ask a follow-up…  or  /gen mnemonic  (Enter)" autocomplete="off"
       onkeydown="event.stopPropagation()">
   </form>
 </div>
@@ -284,7 +563,8 @@ BAR = """
 def on_card_will_show(text: str, card, kind: str) -> str:
     if kind != "reviewAnswer" or not cfg().get("show_bar", True):
         return text
-    html = text + BAR
+    _showing_gen.discard(card.id)
+    html = text + BAR.replace("__SELJS__", SEL_JS)
     sess = _sessions.get(card.id)
     if sess and sess.get("html"):
         html += (
@@ -302,6 +582,8 @@ def on_js_message(handled, message: str, context):
         explain(parts[2])
     elif parts[1] == "ask":
         ask(urllib.parse.unquote(parts[2]))
+    elif parts[1] == "savesel":
+        save_selection(urllib.parse.unquote(parts[2]))
     elif parts[1] == "save":
         save_to_field()
     return (True, None)
@@ -314,8 +596,11 @@ def on_shortcuts(state: str, shortcuts: list) -> None:
     shortcuts.append((c.get("shortcut", "x"), lambda: explain(c.get("default_mode", "exam"))))
     if c.get("save_shortcut"):
         shortcuts.append((c["save_shortcut"], save_to_field))
+    if c.get("selection_shortcut"):
+        shortcuts.append((c["selection_shortcut"], save_selection_from_page))
 
 
 gui_hooks.card_will_show.append(on_card_will_show)
 gui_hooks.webview_did_receive_js_message.append(on_js_message)
 gui_hooks.state_shortcuts_will_change.append(on_shortcuts)
+gui_hooks.reviewer_did_answer_card.append(on_answer)

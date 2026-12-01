@@ -10,8 +10,20 @@
 
 **shortcut** / **save_shortcut** – keys on the answer side. Set `save_shortcut` to `""` to disable.
 
+**selection_shortcut** – key that saves whatever you've highlighted inside the Claude explanation (same as the Save highlight button). Set to `""` to disable.
+
 **explanation_field** – list of fields "Save to field" tries, in order; the first one the card has is used. The explanation is added *below* whatever is already in that field (your own notes are kept), and saving again replaces the previous Claude explanation instead of stacking. AnkiPapers cards use **Supplement**, standard Cloze uses **Back Extra**.
 
 **max_images** – how many images from the note are sent to Claude (0 = text only).
 
 **show_bar** – show the Claude buttons under the answer.
+
+**lecture_context** – for AnkiPapers cards, send the section of your lecture paper the card came from (heading to next heading), so explanations use your notes' wording. Labels show "your notes" when this was used. **lecture_context_lines** caps how many lines of the section are sent (centred on the card).
+
+**lecture_scope** – `"paper"` (default) sends your whole lecture paper when it is under **lecture_paper_chars** (~15,000 characters, roughly 4,000 tokens, about a cent on Sonnet) so a mechanism explained earlier in your notes is available too; longer papers, or `"section"`, send only the part under the card's heading. Claude is told your notes are the source of truth: it can add background, but must not say anything that contradicts them.
+
+**auto_explain_on_again** – when you press Again, quietly fetch an explanation in the background; it's waiting when the card comes back. **auto_again_mode** picks the style (`exam` by default). **auto_save_on_again** also saves it into Supplement / Back Extra automatically (off by default). **auto_skip_if_saved** skips cards that already have a saved explanation, so you aren't charged twice.
+
+**ankipapers_addon** – folder name of the AnkiPapers add-on (only change this if AnkiPapers is installed under a different number).
+
+**generate_model** / **gen_max_tokens** – the `/gen` command (type it in the follow-up box, e.g. `/gen mnemonic`, `/gen one-line example`, `/gen exam question`). It sends only the card's own text, no images and no lecture notes, and caps the reply at **gen_max_tokens** (~40 words), so each use costs a fraction of a cent. **Save to field** then adds the snippet under what's already on the card without replacing a saved explanation.
