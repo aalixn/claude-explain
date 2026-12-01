@@ -31,3 +31,8 @@
 **/gen diagram** – type `/gen diagram` (or `/diagram`, or click the Diagram button) to get one small, simple diagram of the card drawn as an SVG, and `/gen diagram <hint>` to steer it, e.g. `/gen diagram flow of water from madreporite to tube feet`. It sends only the card's text plus a short slice (~2,500 characters) of your lecture notes around the card, so Claude draws what your notes say, and caps the reply at **diagram_max_tokens**. Set **diagram_use_notes** to `false` to send the card text alone (cheaper). **diagram_model** picks the model (`claude-haiku-5-5` is cheapest). **Save to field** then stores the diagram as an image file on the card (it syncs to your phone like any picture); saved diagrams, highlights and `/gen` snippets are kept when you later save a full explanation.
 
 **add_shortcut** – key for the **Add to field** button (default Shift+A). It adds whatever is on screen (a follow-up answer, a `/gen` snippet, a diagram, or the full explanation) as an extra block under what's already on the card, so you can keep building up the card. **Save to field** instead swaps the previous full explanation for the one on screen. Set `add_shortcut` to `""` to disable.
+
+
+**font_size** – text size of the Claude Explain panel in pixels, independent of your card font. Default 13. Try 12 for smaller or 15 for bigger.
+
+**show_followup_box** – `false` (default) hides the follow-up text box until you click the speech-bubble icon in the bar. Set `true` to always show it.

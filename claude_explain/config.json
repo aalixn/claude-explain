@@ -34,5 +34,6 @@
     "diagram_use_notes": true,
     "diagram_notes_chars": 2500,
     "add_shortcut": "Shift+A",
-    "font_scale": 1.15
+    "font_size": 13,
+    "show_followup_box": false
 }

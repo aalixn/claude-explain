@@ -681,35 +681,44 @@ def on_answer(reviewer, card, ease: int) -> None:
 BAR = """
 <div id="ce-wrap">
   <div id="ce-bar">
-    <span class="ce-title">Claude</span>
-    <button onclick="pycmd('ce:explain:simple')">Simple</button>
-    <button onclick="pycmd('ce:explain:exam')">Exam</button>
-    <button onclick="pycmd('ce:explain:mcat')">MCAT</button>
-    <button onclick="pycmd('ce:explain:deep')">Deep</button>
-    <button onclick="pycmd('ce:ask:'+encodeURIComponent('/diagram'))" title="Draw a simple diagram of this card (type /gen diagram <hint> to steer it)">Diagram</button>
-    <button onclick="pycmd('ce:save')" title="Add to the card's extra-info field (Supplement / Back Extra)">Save to field</button>
-    <button onclick="pycmd('ce:add')" title="Add what's shown as an extra block, keeping what's already saved on the card">Add to field</button>
-    <button onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Highlight part of the explanation, then click to save just that part">Save highlight</button>
+    <span class="ce-seg">
+      <button onclick="ceSel(this);pycmd('ce:explain:simple')">Simple</button>
+      <button onclick="ceSel(this);pycmd('ce:explain:exam')">Exam</button>
+      <button onclick="ceSel(this);pycmd('ce:explain:mcat')">MCAT</button>
+      <button onclick="ceSel(this);pycmd('ce:explain:deep')">Deep</button>
+      <button onclick="ceSel(this);pycmd('ce:ask:'+encodeURIComponent('/diagram'))" title="Draw a simple diagram of this card (type /gen diagram <hint> to steer it)">Diagram</button>
+    </span>
+    <span class="ce-sp"></span>
+    <button class="ce-ib" aria-label="Save to field" onclick="pycmd('ce:save')" title="Save to field: replace the saved explanation (extras are kept)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h10l4 4v12H4V4z"/><path d="M8 4v5h7V4"/><rect x="8" y="14" width="8" height="6"/></svg></button>
+    <button class="ce-ib" aria-label="Add to field" onclick="pycmd('ce:add')" title="Add to field: add what's shown as an extra block"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+    <button class="ce-ib" aria-label="Ask a follow-up" onclick="ceAsk()" title="Ask a follow-up (or type /gen mnemonic, /gen diagram)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg></button>
+    <button class="ce-ib" aria-label="Save highlight" onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Save highlight: highlight part of the explanation, then click"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h6"/><path d="M14 4l6 6-8 8-6-6z"/><path d="M6 12l-2 8"/></svg></button>
   </div>
+  <script>function ceAsk(){var f=document.getElementById('ce-ask');var show=f.style.display==='none';f.style.display=show?'block':'none';if(show)document.getElementById('ce-in').focus();}function ceSel(b){var p=b.parentNode.querySelectorAll('button');for(var i=0;i<p.length;i++)p[i].classList.remove('on');b.classList.add('on');}</script>
   <div id="ce-out" style="display:none"></div>
-  <form id="ce-ask" onsubmit="var i=document.getElementById('ce-in');if(i.value){pycmd('ce:ask:'+encodeURIComponent(i.value));i.value='';}return false;">
-    <input id="ce-in" placeholder="Ask a follow-up…  or  /gen mnemonic  ·  /gen diagram  (Enter)" autocomplete="off"
+  <form id="ce-ask" style="display:__ASK__" onsubmit="var i=document.getElementById('ce-in');if(i.value){pycmd('ce:ask:'+encodeURIComponent(i.value));i.value='';}return false;">
+    <input id="ce-in" placeholder="Ask a follow-up…" autocomplete="off"
       onkeydown="event.stopPropagation()">
   </form>
 </div>
 <style>
 #ce-wrap{margin:24px auto 8px;max-width:720px;text-align:left;font-size:__FS__;font-family:system-ui,sans-serif}
-#ce-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-#ce-bar .ce-title{font-weight:600;opacity:.7;margin-right:4px}
-#ce-bar button{font-size:inherit;padding:3px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit;cursor:pointer}
-#ce-bar button:hover{background:rgba(128,128,128,.15)}
+#ce-bar{display:flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:center}
+#ce-bar .ce-sp{flex:none;width:12px}
+#ce-bar button{-webkit-appearance:none;appearance:none;box-shadow:none;margin:0;min-height:0;font-size:inherit;font-family:inherit;font-weight:400;cursor:pointer;color:inherit;border:0;background:transparent;line-height:1}
+.ce-seg{display:inline-flex;background:rgba(128,128,128,.16);border-radius:8px;padding:2px}
+.ce-seg button{padding:5px 11px;border-radius:6px;box-shadow:none}
+.ce-seg button:hover{background:rgba(128,128,128,.18)}
+.ce-seg button.on{background:rgba(255,255,255,.16);box-shadow:0 0 0 .5px rgba(128,128,128,.55)}
+#ce-bar .ce-ib{display:inline-flex;align-items:center;padding:6px;border-radius:6px;opacity:.7}
+#ce-bar .ce-ib:hover{background:rgba(128,128,128,.18);opacity:1}
 #ce-out{margin-top:10px;padding:10px 14px;border-left:3px solid #d97757;background:rgba(128,128,128,.08);border-radius:4px;line-height:1.45}
 #ce-out .ce-label{font-size:.75em;letter-spacing:.08em;opacity:.6;margin:0 0 4px}
 #ce-out .ce-q{margin-top:12px;opacity:.85}
 #ce-out .ce-err{color:#d33}
 #ce-out svg{max-width:100%;height:auto;display:block;margin:8px 0}
 #ce-ask{margin-top:8px}
-#ce-in{font-size:inherit;width:100%;box-sizing:border-box;padding:6px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
+#ce-in{-webkit-appearance:none;appearance:none;font-size:inherit;width:100%;box-sizing:border-box;padding:5px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
 </style>
 """
 
@@ -718,7 +727,7 @@ def on_card_will_show(text: str, card, kind: str) -> str:
     if kind != "reviewAnswer" or not cfg().get("show_bar", True):
         return text
     _showing_gen.discard(card.id)
-    html = text + BAR.replace("__SELJS__", SEL_JS).replace("__FS__", "%sem" % (cfg().get("font_scale") or 1.15))
+    html = text + BAR.replace("__ASK__", "block" if cfg().get("show_followup_box") else "none").replace("__SELJS__", SEL_JS).replace("__FS__", "%spx" % (cfg().get("font_size") or 13))
     sess = _sessions.get(card.id)
     if sess and sess.get("html"):
         html += (
