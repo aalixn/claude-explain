@@ -613,6 +613,26 @@ def save_to_field() -> None:
     _save_html(r.card, sess["html"])
 
 
+def add_to_field() -> None:
+    """Add what is on screen (explanation, follow-up answer, snippet or diagram) as an extra block,
+    keeping whatever is already saved on the card."""
+    r = mw.reviewer
+    if not r.card:
+        return
+    cid = r.card.id
+    if cid in _showing_gen and _gen.get(cid):
+        if _gen_svg.get(cid):
+            save_diagram(r.card, _gen_svg[cid])
+        else:
+            _save_html(r.card, _gen[cid], replace=False, what="Snippet")
+        return
+    sess = _sessions.get(cid)
+    if not sess or not sess.get("html"):
+        tooltip("Nothing to add yet — get an explanation first.")
+        return
+    _save_html(r.card, sess["html"], replace=False, what="Added")
+
+
 # ---------- save just a highlighted part ----------
 
 # Runs in the reviewer page: the HTML of whatever is selected inside the Claude box ('' if none).
@@ -668,6 +688,7 @@ BAR = """
     <button onclick="pycmd('ce:explain:deep')">Deep</button>
     <button onclick="pycmd('ce:ask:'+encodeURIComponent('/diagram'))" title="Draw a simple diagram of this card (type /gen diagram <hint> to steer it)">Diagram</button>
     <button onclick="pycmd('ce:save')" title="Add to the card's extra-info field (Supplement / Back Extra)">Save to field</button>
+    <button onclick="pycmd('ce:add')" title="Add what's shown as an extra block, keeping what's already saved on the card">Add to field</button>
     <button onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Highlight part of the explanation, then click to save just that part">Save highlight</button>
   </div>
   <div id="ce-out" style="display:none"></div>
@@ -677,10 +698,10 @@ BAR = """
   </form>
 </div>
 <style>
-#ce-wrap{margin:24px auto 8px;max-width:720px;text-align:left;font-size:0.85em;font-family:system-ui,sans-serif}
+#ce-wrap{margin:24px auto 8px;max-width:720px;text-align:left;font-size:__FS__;font-family:system-ui,sans-serif}
 #ce-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 #ce-bar .ce-title{font-weight:600;opacity:.7;margin-right:4px}
-#ce-bar button{padding:3px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit;cursor:pointer}
+#ce-bar button{font-size:inherit;padding:3px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit;cursor:pointer}
 #ce-bar button:hover{background:rgba(128,128,128,.15)}
 #ce-out{margin-top:10px;padding:10px 14px;border-left:3px solid #d97757;background:rgba(128,128,128,.08);border-radius:4px;line-height:1.45}
 #ce-out .ce-label{font-size:.75em;letter-spacing:.08em;opacity:.6;margin:0 0 4px}
@@ -688,7 +709,7 @@ BAR = """
 #ce-out .ce-err{color:#d33}
 #ce-out svg{max-width:100%;height:auto;display:block;margin:8px 0}
 #ce-ask{margin-top:8px}
-#ce-in{width:100%;box-sizing:border-box;padding:6px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
+#ce-in{font-size:inherit;width:100%;box-sizing:border-box;padding:6px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
 </style>
 """
 
@@ -697,7 +718,7 @@ def on_card_will_show(text: str, card, kind: str) -> str:
     if kind != "reviewAnswer" or not cfg().get("show_bar", True):
         return text
     _showing_gen.discard(card.id)
-    html = text + BAR.replace("__SELJS__", SEL_JS)
+    html = text + BAR.replace("__SELJS__", SEL_JS).replace("__FS__", "%sem" % (cfg().get("font_scale") or 1.15))
     sess = _sessions.get(card.id)
     if sess and sess.get("html"):
         html += (
@@ -717,6 +738,8 @@ def on_js_message(handled, message: str, context):
         ask(urllib.parse.unquote(parts[2]))
     elif parts[1] == "savesel":
         save_selection(urllib.parse.unquote(parts[2]))
+    elif parts[1] == "add":
+        add_to_field()
     elif parts[1] == "save":
         save_to_field()
     return (True, None)
@@ -729,6 +752,8 @@ def on_shortcuts(state: str, shortcuts: list) -> None:
     shortcuts.append((c.get("shortcut", "x"), lambda: explain(c.get("default_mode", "exam"))))
     if c.get("save_shortcut"):
         shortcuts.append((c["save_shortcut"], save_to_field))
+    if c.get("add_shortcut"):
+        shortcuts.append((c["add_shortcut"], add_to_field))
     if c.get("selection_shortcut"):
         shortcuts.append((c["selection_shortcut"], save_selection_from_page))
 
