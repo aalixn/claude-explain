@@ -15,8 +15,11 @@ import importlib
 import sys
 import json
 import os
+import random
 import re
+import time
 import urllib.parse
+from html import escape as _esc
 
 import requests
 from anki.utils import strip_html
@@ -276,9 +279,17 @@ def _model_for(mode: str) -> str:
     return per_mode.get(mode) or c.get("model", "claude-sonnet-5-5")
 
 
-def _call_claude(messages: list, model: str, system: str = None, max_tokens: int = None) -> str:
+def _call_claude(messages: list, model: str, system: str = None, max_tokens: int = None, on_text=None) -> str:
     c = cfg()
     key = (c.get("api_key") or "").strip() or os.environ.get("ANTHROPIC_API_KEY", "")
+    body = {
+        "model": model,
+        "max_tokens": int(max_tokens or c.get("max_tokens", 1200)),
+        "system": system or SYSTEM,
+        "messages": messages,
+    }
+    if on_text:
+        body["stream"] = True
     r = requests.post(
         API_URL,
         headers={
@@ -286,13 +297,9 @@ def _call_claude(messages: list, model: str, system: str = None, max_tokens: int
             "anthropic-version": "2023-06-01",
             "content-type": "application/json",
         },
-        json={
-            "model": model,
-            "max_tokens": int(max_tokens or c.get("max_tokens", 1200)),
-            "system": system or SYSTEM,
-            "messages": messages,
-        },
+        json=body,
         timeout=90,
+        stream=bool(on_text),
     )
     if r.status_code != 200:
         try:
@@ -300,8 +307,32 @@ def _call_claude(messages: list, model: str, system: str = None, max_tokens: int
         except Exception:
             msg = r.text
         raise RuntimeError(f"Claude API error {r.status_code}: {msg}")
-    out = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
-    return _clean(out)
+    if not on_text:
+        out = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+        return _clean(out)
+    parts, last = [], 0.0
+    for raw in r.iter_lines():
+        line = raw.decode("utf-8", "replace") if raw else ""
+        if not line.startswith("data:"):
+            continue
+        try:
+            ev = json.loads(line[5:].strip())
+        except ValueError:
+            continue
+        if ev.get("type") == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
+            parts.append(ev["delta"].get("text", ""))
+            now = time.monotonic()
+            if now - last > 0.12:
+                last = now
+                on_text("".join(parts))
+        elif ev.get("type") == "error":
+            raise RuntimeError(ev.get("error", {}).get("message", "stream error"))
+    return _clean("".join(parts))
+
+
+def _partial_html(text: str) -> str:
+    """Clean half-written HTML so it can be shown mid-stream (drop a tag that isn't finished yet)."""
+    return re.sub(r"<[^>]*$", "", _clean(text))
 
 
 def _clean(html: str) -> str:
@@ -314,10 +345,11 @@ def _clean(html: str) -> str:
 
 # ---------- reviewer UI ----------
 
-def _set_output(html: str) -> None:
+def _set_output(html: str, streaming: bool = False) -> None:
     js = (
         "(function(){var e=document.getElementById('ce-out');"
-        f"if(e){{e.innerHTML={json.dumps(html)};e.style.display='block';}}}})()"
+        f"if(e){{e.innerHTML={json.dumps(html)};e.style.display='block';e.classList.remove('ce-right');"
+        f"e.classList.{'add' if streaming else 'remove'}('ce-streaming');}}}})()"
     )
     mw.reviewer.web.eval(js)
 
@@ -378,7 +410,16 @@ def _request(cid: int, messages: list, prefix_html: str, model: str,
         if r.card and r.card.id == cid and (show or (reply is not None and r.state == "answer")):
             _set_output(sess["html"] if reply is not None else prefix_html + err)
 
-    mw.taskman.run_in_background(lambda: _call_claude(messages, model), on_done)
+    on_text = None
+    if show and cfg().get("stream", True):
+        def on_text(partial):  # background thread
+            def ui():
+                rr = mw.reviewer
+                if cid in _pending and rr.card and rr.card.id == cid:
+                    _set_output(prefix_html + _partial_html(partial), streaming=True)
+            mw.taskman.run_on_main(ui)
+
+    mw.taskman.run_in_background(lambda: _call_claude(messages, model, on_text=on_text), on_done)
 
 
 def _run(card, messages: list, prefix_html: str, model: str) -> None:
@@ -678,6 +719,90 @@ def on_answer(reviewer, card, ease: int) -> None:
              model, show=False, after=after)
 
 
+# ---------- lecture quiz ----------
+
+QUIZ_SYSTEM = (
+    "You write multiple-choice questions like a university biology exam, from the student's lecture notes.\n"
+    "- Cover the WHOLE lecture in the notes, not only the marked card; mix recall, comparison and application.\n"
+    "- Exactly 4 options, exactly one correct, and the notes must support it. Never contradict the notes.\n"
+    "- Every wrong option must be plausible: from the same category as the right answer (other structures, "
+    "classes, processes or terms from this lecture), similar length and wording, ideally a common mix-up. "
+    "No joke options, no 'all/none of the above', nothing obviously wrong.\n"
+    "- why: 1-2 sentences, why the answer is right and why the most tempting wrong option is wrong.\n"
+    "Return ONLY a JSON array: [{\"q\": \"...\", \"options\": [\"...\", \"...\", \"...\", \"...\"], "
+    "\"answer\": 0, \"why\": \"...\"}]"
+)
+_quiz: dict = {}
+
+
+def quiz() -> None:
+    r = mw.reviewer
+    if not r.card or not _has_key():
+        return
+    card, cid, c = r.card, r.card.id, cfg()
+    n = int(c.get("quiz_questions", 5))
+    content, notes = _card_context(card)
+    content = content + [{"type": "text", "text": f"\n\nWrite {n} questions."}]
+    model = c.get("quiz_model") or _model_for("exam")
+    _showing_gen.discard(cid)
+    _set_output("<p class='ce-label'>QUIZ</p><p class='ce-wait'><i>Writing your quiz…</i></p>")
+
+    def on_done(fut):
+        try:
+            raw = fut.result()
+            m = re.search(r"\[.*\]", raw, re.S)
+            items = []
+            for it in json.loads(m.group(0) if m else raw):
+                opts, ans = it.get("options") or [], it.get("answer")
+                if it.get("q") and len(opts) == 4 and isinstance(ans, int) and 0 <= ans < 4:
+                    order = list(range(4))
+                    random.shuffle(order)
+                    items.append({"q": it["q"], "options": [opts[i] for i in order],
+                                  "answer": order.index(ans), "why": it.get("why", "")})
+            if not items:
+                raise ValueError("no usable questions")
+        except Exception as e:  # noqa: BLE001
+            if mw.reviewer.card and mw.reviewer.card.id == cid:
+                _set_output(f"<p class='ce-err'>Quiz failed: {_esc(str(e))}</p>")
+            return
+        _quiz[cid] = {"items": items[:n], "i": 0, "score": 0, "notes": notes}
+        if mw.reviewer.card and mw.reviewer.card.id == cid:
+            _quiz_show(cid)
+
+    mw.taskman.run_in_background(
+        lambda: _call_claude([{"role": "user", "content": content}], model, system=QUIZ_SYSTEM,
+                             max_tokens=int(c.get("quiz_max_tokens", 2000))), on_done)
+
+
+def _quiz_show(cid: int) -> None:
+    st = _quiz[cid]
+    n, i = len(st["items"]), st["i"]
+    if i >= n:
+        _set_output(f"<p class='ce-label'>QUIZ · DONE</p><p class='ce-final'>{st['score']} / {n}</p>"
+                    "<button class='ce-next' onclick=\"pycmd('ce:quiz')\">New quiz</button>")
+        return
+    it = st["items"][i]
+    opts = "".join(
+        f"<button class='ce-opt' data-ok='{1 if j == it['answer'] else 0}' onclick='ceQz(this)'>"
+        f"{'ABCD'[j]}. {_esc(str(o))}</button>" for j, o in enumerate(it["options"]))
+    _set_output(
+        f"<p class='ce-label'>QUIZ · QUESTION {i + 1} OF {n} · SCORE {st['score']}</p>"
+        f"<p class='ce-qq'>{_esc(str(it['q']))}</p>{opts}"
+        f"<p id='ce-why' style='display:none'>{_esc(str(it['why']))}</p>"
+        "<button id='ce-next' class='ce-next' style='display:none' "
+        "onclick=\"pycmd('ce:quiznext:'+this.dataset.ok)\">Next →</button>")
+
+
+def quiz_next(ok: str) -> None:
+    r = mw.reviewer
+    st = r.card and _quiz.get(r.card.id)
+    if not st:
+        return
+    st["score"] += 1 if ok == "1" else 0
+    st["i"] += 1
+    _quiz_show(r.card.id)
+
+
 # ---------- leech helper ----------
 
 LEECH_SYSTEM = (
@@ -819,6 +944,7 @@ BAR = """
       <button onclick="ceSel(this);pycmd('ce:explain:mcat')">MCAT</button>
       <button onclick="ceSel(this);pycmd('ce:explain:deep')">Deep</button>
       <button onclick="ceSel(this);pycmd('ce:ask:'+encodeURIComponent('/diagram'))" title="Draw a simple diagram of this card (type /gen diagram <hint> to steer it)">Diagram</button>
+      <button onclick="ceSel(this);pycmd('ce:quiz')" title="Exam-style multiple-choice quiz on this whole lecture">Quiz</button>
     </span>
     <span class="ce-sp"></span>
     <button class="ce-ib" aria-label="Save to field" onclick="pycmd('ce:save')" title="Save to field: replace the saved explanation (extras are kept)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h10l4 4v12H4V4z"/><path d="M8 4v5h7V4"/><rect x="8" y="14" width="8" height="6"/></svg></button>
@@ -826,7 +952,7 @@ BAR = """
     <button class="ce-ib" aria-label="Ask a follow-up" onclick="ceAsk()" title="Ask a follow-up (or type /gen mnemonic, /gen diagram)"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg></button>
     <button class="ce-ib" aria-label="Save highlight" onmousedown="event.preventDefault()" onclick="pycmd('ce:savesel:'+encodeURIComponent(__SELJS__))" title="Save highlight: highlight part of the explanation, then click"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h6"/><path d="M14 4l6 6-8 8-6-6z"/><path d="M6 12l-2 8"/></svg></button>
   </div>
-  <script>function ceAsk(){var f=document.getElementById('ce-ask');var show=f.style.display==='none';f.style.display=show?'block':'none';if(show)document.getElementById('ce-in').focus();}function ceSel(b){var p=b.parentNode.querySelectorAll('button');for(var i=0;i<p.length;i++)p[i].classList.remove('on');b.classList.add('on');}</script>
+  <script>function ceQz(b){var o=b.parentNode.querySelectorAll('.ce-opt');if(o[0].disabled)return;var ok=b.dataset.ok==='1';for(var i=0;i<o.length;i++){o[i].disabled=true;if(o[i].dataset.ok==='1')o[i].classList.add('ok');}if(!ok)b.classList.add('bad');else document.getElementById('ce-out').classList.add('ce-right');var w=document.getElementById('ce-why');w.innerHTML=(ok?'<b class="ce-yes">✓ Correct.</b> ':'<b class="ce-no">Not quite.</b> ')+w.innerHTML;w.style.display='block';var n=document.getElementById('ce-next');n.dataset.ok=ok?'1':'0';n.style.display='inline-block';}function ceAsk(){var f=document.getElementById('ce-ask');var show=f.style.display==='none';f.style.display=show?'block':'none';if(show)document.getElementById('ce-in').focus();}function ceSel(b){var p=b.parentNode.querySelectorAll('button');for(var i=0;i<p.length;i++)p[i].classList.remove('on');b.classList.add('on');}</script>
   <div id="ce-out" style="display:none"></div>
   <form id="ce-ask" style="display:__ASK__" onsubmit="var i=document.getElementById('ce-in');if(i.value){pycmd('ce:ask:'+encodeURIComponent(i.value));i.value='';}return false;">
     <input id="ce-in" placeholder="Ask a follow-up…" autocomplete="off"
@@ -849,6 +975,21 @@ BAR = """
 #ce-out .ce-q{margin-top:12px;opacity:.85}
 #ce-out .ce-err{color:#d33}
 #ce-out svg{max-width:100%;height:auto;display:block;margin:8px 0}
+#ce-out{transition:border-color .4s}
+#ce-out.ce-streaming{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 2.6em),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 2.6em),transparent)}
+#ce-out.ce-right{border-left-color:#2ea043}
+#ce-out .ce-qq{margin:0 0 8px;font-weight:500}
+#ce-out .ce-opt,#ce-out .ce-next{-webkit-appearance:none;appearance:none;box-shadow:none;font:inherit;color:inherit;cursor:pointer;background:transparent;border:1px solid rgba(128,128,128,.35);border-radius:6px}
+#ce-out .ce-opt{display:block;width:100%;text-align:left;margin:5px 0;padding:7px 10px;transition:background .3s,border-color .3s}
+#ce-out .ce-opt:hover:not(:disabled){background:rgba(128,128,128,.12)}
+#ce-out .ce-opt:disabled{cursor:default;color:inherit}
+#ce-out .ce-opt.ok{background:rgba(46,160,67,.2);border-color:#2ea043;animation:ce-pop .4s ease}
+#ce-out .ce-opt.bad{background:rgba(218,54,51,.12);border-color:#da3633}
+#ce-out .ce-yes{color:#2ea043}
+#ce-out .ce-no{color:#da3633}
+#ce-out .ce-next{margin-top:8px;padding:5px 12px}
+#ce-out .ce-final{font-size:1.6em;margin:4px 0}
+@keyframes ce-pop{50%{transform:scale(1.015)}}
 #ce-ask{margin-top:8px}
 #ce-in{-webkit-appearance:none;appearance:none;font-size:inherit;width:100%;box-sizing:border-box;padding:5px 10px;border-radius:6px;border:1px solid rgba(128,128,128,.45);background:transparent;color:inherit}
 </style>
@@ -879,6 +1020,10 @@ def on_js_message(handled, message: str, context):
         ask(urllib.parse.unquote(parts[2]))
     elif parts[1] == "savesel":
         save_selection(urllib.parse.unquote(parts[2]))
+    elif parts[1] == "quiz":
+        quiz()
+    elif parts[1] == "quiznext":
+        quiz_next(parts[2] if len(parts) > 2 else "0")
     elif parts[1] == "add":
         add_to_field()
     elif parts[1] == "save":

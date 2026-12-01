@@ -43,3 +43,9 @@
 - **leech_max_cards** – most cards to suggest (default 4).
 - **leech_note_type** – note type for the new cards (default `Basic`; uses its first two fields).
 - **leech_tag** – tag added to the new cards (default `leech-split`).
+
+**stream** – `true` (default) shows explanations as Claude writes them, with a soft fade at the bottom edge. `false` waits for the full answer.
+
+**Quiz** – the Quiz button writes exam-style multiple-choice questions on the whole lecture from your notes, with plausible wrong answers.
+- **quiz_questions** – questions per quiz (default 5).
+- **quiz_model** – model used (blank = same as Exam mode).

@@ -41,5 +41,9 @@
     "leech_max_cards": 4,
     "leech_max_tokens": 700,
     "leech_note_type": "Basic",
-    "leech_tag": "leech-split"
+    "leech_tag": "leech-split",
+    "stream": true,
+    "quiz_questions": 5,
+    "quiz_model": "",
+    "quiz_max_tokens": 2000
 }
