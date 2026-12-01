@@ -35,5 +35,11 @@
     "diagram_notes_chars": 2500,
     "add_shortcut": "Shift+A",
     "font_size": 13,
-    "show_followup_box": false
+    "show_followup_box": false,
+    "leech_helper": true,
+    "leech_model": "",
+    "leech_max_cards": 4,
+    "leech_max_tokens": 700,
+    "leech_note_type": "Basic",
+    "leech_tag": "leech-split"
 }

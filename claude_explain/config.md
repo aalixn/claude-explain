@@ -36,3 +36,10 @@
 **font_size** – text size of the Claude Explain panel in pixels, independent of your card font. Default 13. Try 12 for smaller or 15 for bigger.
 
 **show_followup_box** – `false` (default) hides the follow-up text box until you click the speech-bubble icon in the bar. Set `true` to always show it.
+
+**Leech helper** – when a card becomes a leech (Anki's own rule: the deck's leech threshold, 8 lapses by default), Claude splits it into simpler cards based on your lecture notes. You can edit or untick them, then add them to the same deck, tagged `leech-split`. Adding them suspends the original. If you skip, the original stays active and is suspended if it becomes a leech again.
+- **leech_helper** – `true`/`false` to turn it on or off.
+- **leech_model** – model used (blank = same as Exam mode).
+- **leech_max_cards** – most cards to suggest (default 4).
+- **leech_note_type** – note type for the new cards (default `Basic`; uses its first two fields).
+- **leech_tag** – tag added to the new cards (default `leech-split`).

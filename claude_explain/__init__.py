@@ -678,6 +678,138 @@ def on_answer(reviewer, card, ease: int) -> None:
              model, show=False, after=after)
 
 
+# ---------- leech helper ----------
+
+LEECH_SYSTEM = (
+    "You rewrite a flashcard a student keeps failing (a leech) into smaller, clearer cards.\n"
+    "Rules: each new card tests ONE fact; short front (a direct question), short back (a few words). "
+    "Use the student's lecture notes as the source of truth: same terms, never contradict them, add nothing they "
+    "don't support. Cover everything the original card tests, nothing more. Avoid yes/no questions.\n"
+    "Return ONLY a JSON array, no prose: [{\"front\": \"...\", \"back\": \"...\"}, ...]"
+)
+_leech_dialogs = []
+
+
+def _leech_threshold(card) -> int:
+    try:
+        conf = mw.col.decks.config_dict_for_deck_id(card.odid or card.did)
+        return int(conf["lapse"]["leechFails"])
+    except Exception:
+        return 8
+
+
+def _leech_event(card) -> str:
+    """'' if this answer didn't make the card a leech, 'first' for its first leech, 'again' for later ones."""
+    th = _leech_threshold(card)
+    if not th or card.lapses < th:
+        return ""
+    step = max(1, -(-th // 2))
+    if (card.lapses - th) % step:
+        return ""
+    return "first" if card.lapses == th else "again"
+
+
+def on_leech_check(reviewer, card, ease: int) -> None:
+    c = cfg()
+    if ease != 1 or not c.get("leech_helper", True):
+        return
+    card = mw.col.get_card(card.id)
+    ev = _leech_event(card)
+    if ev == "again":
+        from aqt.operations.scheduling import suspend_cards
+        suspend_cards(parent=mw, card_ids=[card.id]).run_in_background()
+        tooltip("Leech again — original card suspended.", period=4000)
+    elif ev == "first" and _key_set():
+        _leech_suggest(card)
+
+
+def _leech_suggest(card) -> None:
+    c = cfg()
+    content, _ = _card_context(card)
+    n = int(c.get("leech_max_cards", 4))
+    content = content + [{"type": "text", "text":
+        f"\n\nThe student has failed this card {card.lapses} times. Split it into 2-{n} simpler cards."}]
+    model = c.get("leech_model") or _model_for("exam")
+    tooltip("Leech — Claude is preparing simpler cards…", period=3000)
+
+    def on_done(fut):
+        try:
+            raw = fut.result()
+            m = re.search(r"\[.*\]", raw, re.S)
+            items = json.loads(m.group(0) if m else raw)
+            items = [i for i in items if isinstance(i, dict) and i.get("front") and i.get("back")][:n]
+        except Exception as e:
+            tooltip(f"Leech helper failed: {e}", period=5000)
+            return
+        if items:
+            _leech_dialog(card, items)
+
+    mw.taskman.run_in_background(
+        lambda: _call_claude([{"role": "user", "content": content}], model, system=LEECH_SYSTEM,
+                             max_tokens=int(c.get("leech_max_tokens", 700))), on_done)
+
+
+def _leech_dialog(card, items: list) -> None:
+    from aqt.qt import (QCheckBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                        QVBoxLayout, QWidget)
+    c = cfg()
+    did = card.odid or card.did
+    orig = strip_html(CE_BLOCK.sub("", card.question())).strip()
+    dlg = QDialog(mw)
+    dlg.setWindowTitle("Claude Explain — leech helper")
+    dlg.setMinimumWidth(560)
+    lay = QVBoxLayout(dlg)
+    head = QLabel(f"<b>This card keeps slipping</b> — failed {card.lapses} times.<br>"
+                  f"<span style='color:gray'>Original: {orig[:160]}</span><br>"
+                  "<span style='color:gray'>Adding cards suspends the original. Skip keeps it active (it's suspended if it becomes a leech again).</span>")
+    head.setWordWrap(True)
+    lay.addWidget(head)
+    rows = []
+    for it in items:
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 4, 0, 4)
+        cb = QCheckBox(); cb.setChecked(True)
+        f = QLineEdit(str(it["front"])); b = QLineEdit(str(it["back"]))
+        f.setPlaceholderText("Front"); b.setPlaceholderText("Back")
+        h.addWidget(cb); h.addWidget(f, 3); h.addWidget(b, 2)
+        lay.addWidget(w)
+        rows.append((cb, f, b))
+    btns = QHBoxLayout(); btns.addStretch(1)
+    skip = QPushButton("Skip"); add = QPushButton("Add cards and suspend original")
+    add.setDefault(True)
+    btns.addWidget(skip); btns.addWidget(add)
+    lay.addLayout(btns)
+
+    def do_add():
+        name = c.get("leech_note_type", "Basic")
+        model = mw.col.models.by_name(name)
+        if not model:
+            showInfo(f"Note type '{name}' not found. Set leech_note_type in the add-on config.")
+            return
+        tag = c.get("leech_tag", "leech-split")
+        added = 0
+        for cb, f, b in rows:
+            if not cb.isChecked() or not f.text().strip() or not b.text().strip():
+                continue
+            note = mw.col.new_note(model)
+            note.fields[0] = f.text().strip()
+            note.fields[1] = b.text().strip()
+            note.tags = [tag]
+            mw.col.add_note(note, did)
+            added += 1
+        if added:
+            from aqt.operations.scheduling import suspend_cards
+            suspend_cards(parent=mw, card_ids=[card.id]).run_in_background()
+        tooltip(f"Added {added} card{'s' if added != 1 else ''} tagged {tag}"
+                + (" — original card suspended." if added else "."), period=5000)
+        dlg.accept()
+
+    add.clicked.connect(do_add)
+    skip.clicked.connect(dlg.reject)
+    dlg.finished.connect(lambda _: _leech_dialogs.remove(dlg) if dlg in _leech_dialogs else None)
+    _leech_dialogs.append(dlg)
+    dlg.show()
+
+
 BAR = """
 <div id="ce-wrap">
   <div id="ce-bar">
@@ -771,3 +903,4 @@ gui_hooks.card_will_show.append(on_card_will_show)
 gui_hooks.webview_did_receive_js_message.append(on_js_message)
 gui_hooks.state_shortcuts_will_change.append(on_shortcuts)
 gui_hooks.reviewer_did_answer_card.append(on_answer)
+gui_hooks.reviewer_did_answer_card.append(on_leech_check)
